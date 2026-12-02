@@ -1,5 +1,6 @@
 #include "OverlayWidget.hpp"
 #include <algorithm>
+#include <cmath>
 #include <shellapi.h>
 #include <dwmapi.h>
 
@@ -9,6 +10,37 @@
 
 namespace {
     OverlayWidget* g_pWidget = nullptr;
+
+    Gdiplus::REAL GetValueFontSizePx(int widgetH, float scale) {
+        return (widgetH <= 24) ? (10.0f * scale) : (11.5f * scale);
+    }
+
+    std::wstring FormatCpuText(const HardwareMetrics& metrics) {
+        return L"CPU " + std::to_wstring(metrics.cpu.usagePercent) + L"%";
+    }
+
+    std::wstring FormatRamText(const HardwareMetrics& metrics) {
+        return L"RAM " + std::to_wstring(metrics.ram.usagePercent) + L"%";
+    }
+
+    std::wstring FormatGpuText(const HardwareMetrics& metrics) {
+        if (metrics.gpu.isAvailable) {
+            std::wstring text = L"GPU " + std::to_wstring(metrics.gpu.utilizationPercent) + L"%";
+            if (metrics.gpu.temperatureC > 0) {
+                text += L" " + std::to_wstring(metrics.gpu.temperatureC) + L"°C";
+            }
+            return text;
+        }
+        return L"GPU --";
+    }
+
+    void ConfigureTextFormat(Gdiplus::StringFormat& sf) {
+        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetFormatFlags(sf.GetFormatFlags() |
+                          Gdiplus::StringFormatFlagsNoWrap |
+                          Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    }
 }
 
 OverlayWidget::OverlayWidget() {
@@ -204,7 +236,66 @@ void OverlayWidget::Destroy() {
     }
 }
 
-bool OverlayWidget::CalculateBounds(int& widgetX, int& widgetY, int& width, int& widgetH, RECT& rcTaskbar, RECT& rcNotify) {
+void OverlayWidget::ComputeLayout(int widgetH, float scale, SegmentLayout& layout) const {
+    const float outerPad = std::round(8.0f * scale);
+    const float sepGap = std::round(5.0f * scale);
+    const float textSafety = std::ceil(2.0f * scale);
+
+    float cpuTextW = 56.0f * scale;
+    float ramTextW = 60.0f * scale;
+    float gpuTextW = 85.0f * scale;
+    float sepTextW = 4.0f * scale;
+
+    if (m_gdiplusInitialized) {
+        Gdiplus::Bitmap measureBmp(1, 1, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(&measureBmp);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+        Gdiplus::Font fontVal(L"Segoe UI", GetValueFontSizePx(widgetH, scale), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fontSep(L"Segoe UI", 10.0f * scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+
+        Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+        ConfigureTextFormat(sf);
+
+        auto measureWidth = [&](const std::wstring& text, const Gdiplus::Font& font) -> float {
+            Gdiplus::RectF bounds;
+            g.MeasureString(text.c_str(), -1, &font, Gdiplus::PointF(0.0f, 0.0f), &sf, &bounds);
+            return std::ceil(bounds.Width);
+        };
+
+        // Fixed segment widths sized for max expected display: "CPU 100%", "RAM 100%", "GPU 100% 99°C"
+        cpuTextW = measureWidth(L"CPU 100%", fontVal);
+        ramTextW = measureWidth(L"RAM 100%", fontVal);
+        gpuTextW = measureWidth(m_lastMetrics.gpu.isAvailable ? L"GPU 100% 99°C" : L"GPU --", fontVal);
+        sepTextW = std::max(measureWidth(L"|", fontSep), 4.0f * scale);
+    }
+
+    layout.cpuW = cpuTextW + textSafety;
+    layout.ramW = ramTextW + textSafety;
+    layout.gpuW = gpuTextW + textSafety;
+    layout.sepW = sepTextW + textSafety;
+
+    float x = outerPad;
+    layout.cpuX = x;
+    x += layout.cpuW + sepGap;
+
+    layout.sep1X = x;
+    x += layout.sepW + sepGap;
+
+    layout.ramX = x;
+    x += layout.ramW + sepGap;
+
+    layout.sep2X = x;
+    x += layout.sepW + sepGap;
+
+    layout.gpuX = x;
+    x += layout.gpuW + outerPad;
+
+    layout.totalWidth = static_cast<int>(std::ceil(x));
+}
+
+bool OverlayWidget::CalculateBounds(int& widgetX, int& widgetY, int& width, int& widgetH,
+                                    RECT& rcTaskbar, RECT& rcNotify, SegmentLayout& layout) {
     HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!hTaskbar || !IsWindowVisible(hTaskbar)) {
         return false;
@@ -218,12 +309,14 @@ bool OverlayWidget::CalculateBounds(int& widgetX, int& widgetY, int& width, int&
     if (dpi == 0) dpi = 96;
     float scale = static_cast<float>(dpi) / 96.0f;
 
-    width = static_cast<int>(m_baseWidth * scale);
     int height = static_cast<int>(m_baseHeight * scale);
 
     int taskbarH = rcTaskbar.bottom - rcTaskbar.top;
     widgetH = std::min(height, taskbarH - 4);
     if (widgetH < 22) widgetH = 22;
+
+    ComputeLayout(widgetH, scale, layout);
+    width = layout.totalWidth;
 
     HWND hTrayNotify = FindWindowExW(hTaskbar, nullptr, L"TrayNotifyWnd", nullptr);
     bool hasNotify = false;
@@ -274,8 +367,9 @@ void OverlayWidget::CheckAndReposition() {
 
     int widgetX = 0, widgetY = 0, width = 0, widgetH = 0;
     RECT rcTaskbar = {}, rcNotify = {};
+    SegmentLayout layout = {};
 
-    if (!CalculateBounds(widgetX, widgetY, width, widgetH, rcTaskbar, rcNotify)) {
+    if (!CalculateBounds(widgetX, widgetY, width, widgetH, rcTaskbar, rcNotify, layout)) {
         return;
     }
 
@@ -316,7 +410,8 @@ void OverlayWidget::Render(bool positionChanged) {
 
     int widgetX = 0, widgetY = 0, width = 0, widgetH = 0;
     RECT rcTaskbar = {}, rcNotify = {};
-    if (!CalculateBounds(widgetX, widgetY, width, widgetH, rcTaskbar, rcNotify)) {
+    SegmentLayout layout = {};
+    if (!CalculateBounds(widgetX, widgetY, width, widgetH, rcTaskbar, rcNotify, layout)) {
         return;
     }
 
@@ -384,7 +479,7 @@ void OverlayWidget::Render(bool positionChanged) {
         g.DrawPath(&borderPen, &path);
 
         // 2. Typography & Brushes
-        Gdiplus::REAL fontValPx = (widgetH <= 24) ? (10.0f * scale) : (11.5f * scale);
+        Gdiplus::REAL fontValPx = GetValueFontSizePx(widgetH, scale);
         Gdiplus::Font fontVal(L"Segoe UI", fontValPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font fontSep(L"Segoe UI", 10.0f * scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
@@ -393,41 +488,30 @@ void OverlayWidget::Render(bool positionChanged) {
         Gdiplus::SolidBrush ramBrush(Gdiplus::Color(255, 59, 130, 246));   // Blue #3B82F6
         Gdiplus::SolidBrush gpuBrush(m_lastMetrics.gpu.isAvailable ? Gdiplus::Color(255, 16, 185, 129) : Gdiplus::Color(200, 160, 170, 185)); // Emerald #10B981
 
-        Gdiplus::StringFormat sf;
-        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-        float segW = static_cast<float>(width) / 3.0f;
+        Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+        ConfigureTextFormat(sf);
 
         // Draw CPU Segment
-        std::wstring cpuText = L"CPU " + std::to_wstring(m_lastMetrics.cpu.usagePercent) + L"%";
-        Gdiplus::RectF rectCpu(2.0f, 0.0f, segW - 2.0f, h);
+        std::wstring cpuText = FormatCpuText(m_lastMetrics);
+        Gdiplus::RectF rectCpu(layout.cpuX, 0.0f, layout.cpuW, h);
         g.DrawString(cpuText.c_str(), -1, &fontVal, rectCpu, &sf, &cpuBrush);
 
         // Separator 1
-        Gdiplus::RectF rectSep1(segW - 5.0f, 0.0f, 10.0f, h);
+        Gdiplus::RectF rectSep1(layout.sep1X, 0.0f, layout.sepW, h);
         g.DrawString(L"|", -1, &fontSep, rectSep1, &sf, &sepBrush);
 
         // Draw RAM Segment
-        std::wstring ramText = L"RAM " + std::to_wstring(m_lastMetrics.ram.usagePercent) + L"%";
-        Gdiplus::RectF rectRam(segW + 2.0f, 0.0f, segW - 4.0f, h);
+        std::wstring ramText = FormatRamText(m_lastMetrics);
+        Gdiplus::RectF rectRam(layout.ramX, 0.0f, layout.ramW, h);
         g.DrawString(ramText.c_str(), -1, &fontVal, rectRam, &sf, &ramBrush);
 
         // Separator 2
-        Gdiplus::RectF rectSep2(segW * 2.0f - 5.0f, 0.0f, 10.0f, h);
+        Gdiplus::RectF rectSep2(layout.sep2X, 0.0f, layout.sepW, h);
         g.DrawString(L"|", -1, &fontSep, rectSep2, &sf, &sepBrush);
 
         // Draw GPU Segment
-        std::wstring gpuText;
-        if (m_lastMetrics.gpu.isAvailable) {
-            gpuText = L"GPU " + std::to_wstring(m_lastMetrics.gpu.utilizationPercent) + L"%";
-            if (m_lastMetrics.gpu.temperatureC > 0) {
-                gpuText += L" " + std::to_wstring(m_lastMetrics.gpu.temperatureC) + L"°C";
-            }
-        } else {
-            gpuText = L"GPU --";
-        }
-        Gdiplus::RectF rectGpu(segW * 2.0f + 2.0f, 0.0f, segW - 2.0f, h);
+        std::wstring gpuText = FormatGpuText(m_lastMetrics);
+        Gdiplus::RectF rectGpu(layout.gpuX, 0.0f, layout.gpuW, h);
         g.DrawString(gpuText.c_str(), -1, &fontVal, rectGpu, &sf, &gpuBrush);
     }
 

@@ -32,7 +32,22 @@ private:
                                      LONG idObject, LONG idChild,
                                      DWORD idEventThread, DWORD dwmsEventTime);
 
-    bool CalculateBounds(int& widgetX, int& widgetY, int& width, int& widgetH, RECT& rcTaskbar, RECT& rcNotify);
+    struct SegmentLayout {
+        float cpuX = 0.0f;
+        float cpuW = 0.0f;
+        float sep1X = 0.0f;
+        float sepW = 0.0f;
+        float ramX = 0.0f;
+        float ramW = 0.0f;
+        float sep2X = 0.0f;
+        float gpuX = 0.0f;
+        float gpuW = 0.0f;
+        int totalWidth = 0;
+    };
+
+    void ComputeLayout(int widgetH, float scale, SegmentLayout& layout) const;
+    bool CalculateBounds(int& widgetX, int& widgetY, int& width, int& widgetH,
+                         RECT& rcTaskbar, RECT& rcNotify, SegmentLayout& layout);
     void Render(bool positionChanged);
 
     HINSTANCE m_hInstance = nullptr;
@@ -46,7 +61,6 @@ private:
     bool m_explicitlyMoving = false;
     bool m_hasInitialPosition = false;
     bool m_hiddenForFullscreen = false;
-    int m_baseWidth = 260;
     int m_baseHeight = 28;
 
     HardwareMetrics m_lastMetrics;
