@@ -26,15 +26,25 @@ constexpr UINT ID_TRAY_RAM = 102;
 constexpr UINT ID_TRAY_GPU = 103;
 constexpr UINT ID_TRAY_APP = 104;
 
+// Application Icon Resource Identifier (matches src/app.rc)
+constexpr UINT IDI_APP_ICON = 101;
+
 // Context Menu Command Identifiers
 constexpr UINT ID_MENU_HEADER       = 2000;
 constexpr UINT ID_MENU_INTERVAL_1S  = 2001;
 constexpr UINT ID_MENU_INTERVAL_2S  = 2002;
 constexpr UINT ID_MENU_INTERVAL_5S  = 2003;
 constexpr UINT ID_MENU_CLICKTHROUGH = 2004;
-constexpr UINT ID_MENU_TASKMGR      = 2005;
+constexpr UINT ID_MENU_STYLE_BAR    = 2005;
+constexpr UINT ID_MENU_STYLE_SPARK  = 2008;
 constexpr UINT ID_MENU_STARTUP      = 2006;
 constexpr UINT ID_MENU_EXIT         = 2007;
+
+// Overlay Visual Style
+enum class OverlayStyle : uint32_t {
+    MicroBar = 0,
+    Sparkline = 1
+};
 
 // Metric Classification for Visual Styling
 enum class MetricType {

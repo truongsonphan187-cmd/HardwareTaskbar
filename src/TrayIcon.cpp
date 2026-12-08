@@ -155,7 +155,6 @@ void TrayIconManager::ShowContextMenu(POINT pt, uint32_t currentIntervalMs) {
 
     // Utilities
     InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
-    InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING, ID_MENU_TASKMGR, L"Open Task Manager");
     InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING | (SystemUtils::IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED),
                 ID_MENU_STARTUP, L"Start with Windows");
 

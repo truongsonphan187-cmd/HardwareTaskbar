@@ -9,35 +9,115 @@ namespace {
     UINT g_wmTaskbarCreated = 0;
     HWND g_hMainWnd = nullptr;
     NOTIFYICONDATAW g_nid = {};
+    HICON g_hTrayIcon = nullptr;
     bool g_trayAdded = false;
+
+    constexpr const wchar_t* REG_APP_SETTINGS = L"Software\\HardwareTaskbar";
+    constexpr const wchar_t* REG_RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+    OverlayStyle LoadSavedStyle() {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_APP_SETTINGS, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            DWORD val = 0;
+            DWORD size = sizeof(val);
+            DWORD type = 0;
+            LONG res = RegQueryValueExW(hKey, L"DisplayStyle", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &size);
+            RegCloseKey(hKey);
+            if (res == ERROR_SUCCESS && type == REG_DWORD && val == static_cast<DWORD>(OverlayStyle::Sparkline)) {
+                return OverlayStyle::Sparkline;
+            }
+        }
+        return OverlayStyle::MicroBar;
+    }
+
+    void SaveStyle(OverlayStyle style) {
+        HKEY hKey = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP_SETTINGS, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+            DWORD val = static_cast<DWORD>(style);
+            RegSetValueExW(hKey, L"DisplayStyle", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+            RegCloseKey(hKey);
+        }
+    }
+
+    uint32_t LoadSavedInterval() {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_APP_SETTINGS, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            DWORD val = 1000;
+            DWORD size = sizeof(val);
+            DWORD type = 0;
+            LONG res = RegQueryValueExW(hKey, L"PollingIntervalMs", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &size);
+            RegCloseKey(hKey);
+            if (res == ERROR_SUCCESS && type == REG_DWORD && (val == 1000 || val == 2000 || val == 5000)) {
+                return val;
+            }
+        }
+        return 1000;
+    }
+
+    void SaveInterval(uint32_t intervalMs) {
+        HKEY hKey = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP_SETTINGS, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+            DWORD val = intervalMs;
+            RegSetValueExW(hKey, L"PollingIntervalMs", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+            RegCloseKey(hKey);
+        }
+    }
 
     bool IsAutoStartEnabled() {
         HKEY hKey = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            wchar_t val[MAX_PATH * 2] = {};
+            DWORD size = sizeof(val);
             DWORD type = 0;
-            LONG res = RegQueryValueExW(hKey, L"HardwareTaskbar", nullptr, &type, nullptr, nullptr);
+            LONG res = RegQueryValueExW(hKey, L"HardwareTaskbar", nullptr, &type, reinterpret_cast<LPBYTE>(val), &size);
             RegCloseKey(hKey);
-            return (res == ERROR_SUCCESS);
+            return (res == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && val[0] != L'\0');
         }
         return false;
     }
 
+    void ShowTrayBalloon(const wchar_t* title, const wchar_t* message) {
+        if (!g_trayAdded) return;
+        NOTIFYICONDATAW nid = g_nid;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        wcscpy_s(nid.szInfoTitle, title);
+        wcscpy_s(nid.szInfo, message);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
     void ToggleAutoStart() {
         HKEY hKey = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ | KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, 0, KEY_READ | KEY_WRITE, &hKey) == ERROR_SUCCESS) {
             if (IsAutoStartEnabled()) {
-                RegDeleteValueW(hKey, L"HardwareTaskbar");
+                if (RegDeleteValueW(hKey, L"HardwareTaskbar") == ERROR_SUCCESS) {
+                    ShowTrayBalloon(L"Hardware Taskbar", L"Start with Windows: Disabled");
+                }
             } else {
                 wchar_t exePath[MAX_PATH] = {0};
                 if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
                     std::wstring cmd = L"\"" + std::wstring(exePath) + L"\"";
-                    RegSetValueExW(hKey, L"HardwareTaskbar", 0, REG_SZ,
-                                  reinterpret_cast<const BYTE*>(cmd.c_str()),
-                                  static_cast<DWORD>((cmd.length() + 1) * sizeof(wchar_t)));
+                    LONG res = RegSetValueExW(hKey, L"HardwareTaskbar", 0, REG_SZ,
+                                              reinterpret_cast<const BYTE*>(cmd.c_str()),
+                                              static_cast<DWORD>((cmd.length() + 1) * sizeof(wchar_t)));
+                    if (res == ERROR_SUCCESS) {
+                        ShowTrayBalloon(L"Hardware Taskbar", L"Start with Windows: Enabled");
+                    }
                 }
             }
             RegCloseKey(hKey);
         }
+    }
+
+    void AddRadioMenuItem(HMENU hMenu, UINT id, const wchar_t* text, bool checked) {
+        MENUITEMINFOW mii = {};
+        mii.cbSize = sizeof(mii);
+        mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING;
+        mii.fType = MFT_STRING | MFT_RADIOCHECK;
+        mii.fState = checked ? MFS_CHECKED : MFS_UNCHECKED;
+        mii.wID = id;
+        mii.dwTypeData = const_cast<LPWSTR>(text);
+        InsertMenuItemW(hMenu, static_cast<UINT>(-1), TRUE, &mii);
     }
 
     void ShowContextMenu(HWND hWnd, POINT pt) {
@@ -46,23 +126,31 @@ namespace {
 
         constexpr UINT POS_END = static_cast<UINT>(-1);
         uint32_t currentInterval = g_hwMonitor.GetInterval();
+        OverlayStyle currentStyle = g_overlayWidget.GetStyle();
+        bool autoStartOn = IsAutoStartEnabled();
 
-        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING | MF_DISABLED, ID_MENU_HEADER, L"Hardware Taskbar Widget");
+        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING | MF_DISABLED, ID_MENU_HEADER, L"Hardware Taskbar");
         InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
 
+        // Display Style submenu (Option A / Option B)
+        HMENU hStyleSub = CreatePopupMenu();
+        AddRadioMenuItem(hStyleSub, ID_MENU_STYLE_BAR, L"Micro Progress Bar", currentStyle == OverlayStyle::MicroBar);
+        AddRadioMenuItem(hStyleSub, ID_MENU_STYLE_SPARK, L"Mini Sparkline", currentStyle == OverlayStyle::Sparkline);
+        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(hStyleSub), L"Display Style");
+
+        // Polling Interval submenu
         HMENU hIntervalSub = CreatePopupMenu();
-        InsertMenuW(hIntervalSub, POS_END, MF_BYPOSITION | MF_STRING | (currentInterval == 1000 ? MF_CHECKED : MF_UNCHECKED),
-                    ID_MENU_INTERVAL_1S, L"1 Second (Fast)");
-        InsertMenuW(hIntervalSub, POS_END, MF_BYPOSITION | MF_STRING | (currentInterval == 2000 ? MF_CHECKED : MF_UNCHECKED),
-                    ID_MENU_INTERVAL_2S, L"2 Seconds (Balanced)");
-        InsertMenuW(hIntervalSub, POS_END, MF_BYPOSITION | MF_STRING | (currentInterval == 5000 ? MF_CHECKED : MF_UNCHECKED),
-                    ID_MENU_INTERVAL_5S, L"5 Seconds (Low Power)");
-        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(hIntervalSub), L"Polling Interval");
+        AddRadioMenuItem(hIntervalSub, ID_MENU_INTERVAL_1S, L"1 Second (Fast)", currentInterval == 1000);
+        AddRadioMenuItem(hIntervalSub, ID_MENU_INTERVAL_2S, L"2 Seconds (Balanced)", currentInterval == 2000);
+        AddRadioMenuItem(hIntervalSub, ID_MENU_INTERVAL_5S, L"5 Seconds (Low Power)", currentInterval == 5000);
+        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(hIntervalSub), L"Refresh Rate");
 
         InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
-        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING, ID_MENU_TASKMGR, L"Open Task Manager");
-        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED),
-                    ID_MENU_STARTUP, L"Start with Windows");
+
+        // Start with Windows with explicit status label + checkmark
+        const wchar_t* startupLabel = autoStartOn ? L"Start with Windows (On)" : L"Start with Windows (Off)";
+        InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING | (autoStartOn ? MF_CHECKED : MF_UNCHECKED),
+                    ID_MENU_STARTUP, startupLabel);
 
         InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
         InsertMenuW(hMenu, POS_END, MF_BYPOSITION | MF_STRING, ID_MENU_EXIT, L"Exit");
@@ -75,13 +163,24 @@ namespace {
     }
 
     void SetupTrayIcon(HWND hWnd) {
+        HINSTANCE hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hWnd, GWLP_HINSTANCE));
+        if (!g_hTrayIcon) {
+            int cx = GetSystemMetrics(SM_CXSMICON);
+            int cy = GetSystemMetrics(SM_CYSMICON);
+            g_hTrayIcon = static_cast<HICON>(LoadImageW(
+                hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
+            if (!g_hTrayIcon) {
+                g_hTrayIcon = LoadIcon(nullptr, IDI_APPLICATION);
+            }
+        }
+
         g_nid = {};
         g_nid.cbSize = sizeof(NOTIFYICONDATAW);
         g_nid.hWnd = hWnd;
         g_nid.uID = ID_TRAY_APP;
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         g_nid.uCallbackMessage = WM_APP_TRAYNOTIFY;
-        g_nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+        g_nid.hIcon = g_hTrayIcon;
         wcscpy_s(g_nid.szTip, L"Hardware Taskbar Monitor");
 
         if (Shell_NotifyIconW(NIM_ADD, &g_nid)) {
@@ -95,6 +194,10 @@ namespace {
         if (g_trayAdded) {
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             g_trayAdded = false;
+        }
+        if (g_hTrayIcon) {
+            DestroyIcon(g_hTrayIcon);
+            g_hTrayIcon = nullptr;
         }
     }
 }
@@ -114,6 +217,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
             SetupTrayIcon(hWnd);
 
             HINSTANCE hInstance = reinterpret_cast<LPCREATESTRUCTW>(lParam)->hInstance;
+            g_overlayWidget.SetStyle(LoadSavedStyle());
             g_overlayWidget.Initialize(hInstance, hWnd);
 
             // Fetch initial snapshot synchronously
@@ -121,8 +225,8 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
             g_hwMonitor.QueryCurrentMetrics(initialMetrics);
             g_overlayWidget.UpdateMetrics(initialMetrics);
 
-            // Start background worker thread (1000ms default)
-            g_hwMonitor.Start(hWnd, 1000);
+            // Start background worker thread using saved interval (1000ms default)
+            g_hwMonitor.Start(hWnd, LoadSavedInterval());
 
             // Trim working set to keep footprint lean (< 10 MB)
             SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
@@ -172,27 +276,31 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
                     ShowContextMenu(hWnd, pt);
                     break;
                 }
-                case WM_LBUTTONDBLCLK: {
-                    ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
-                    break;
-                }
             }
             return 0;
         }
 
         case WM_COMMAND: {
             switch (LOWORD(wParam)) {
+                case ID_MENU_STYLE_BAR:
+                    g_overlayWidget.SetStyle(OverlayStyle::MicroBar);
+                    SaveStyle(OverlayStyle::MicroBar);
+                    break;
+                case ID_MENU_STYLE_SPARK:
+                    g_overlayWidget.SetStyle(OverlayStyle::Sparkline);
+                    SaveStyle(OverlayStyle::Sparkline);
+                    break;
                 case ID_MENU_INTERVAL_1S:
                     g_hwMonitor.SetInterval(1000);
+                    SaveInterval(1000);
                     break;
                 case ID_MENU_INTERVAL_2S:
                     g_hwMonitor.SetInterval(2000);
+                    SaveInterval(2000);
                     break;
                 case ID_MENU_INTERVAL_5S:
                     g_hwMonitor.SetInterval(5000);
-                    break;
-                case ID_MENU_TASKMGR:
-                    ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+                    SaveInterval(5000);
                     break;
                 case ID_MENU_STARTUP:
                     ToggleAutoStart();
@@ -206,6 +314,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 
         case WM_DISPLAYCHANGE:
         case WM_SETTINGCHANGE: {
+            g_overlayWidget.RefreshTheme();
             g_overlayWidget.Reposition();
             return 0;
         }
@@ -253,6 +362,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR /*l
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wc.lpszClassName = CLASS_NAME;
 
     if (!RegisterClassExW(&wc)) {

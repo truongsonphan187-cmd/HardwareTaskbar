@@ -23,7 +23,7 @@ set(SOURCES
 )
 
 # Win32 GUI application (No console window)
-add_executable(HardwareTaskbar WIN32 ${SOURCES} src/app.manifest)
+add_executable(HardwareTaskbar WIN32 ${SOURCES} src/app.manifest src/app.rc)
 
 target_include_directories(HardwareTaskbar PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
