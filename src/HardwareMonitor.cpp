@@ -51,6 +51,13 @@ void HardwareMonitor::SetInterval(uint32_t intervalMs) {
     m_cv.notify_all(); // Wake up worker to immediately adopt new interval
 }
 
+void HardwareMonitor::SetGpuPollingPaused(bool paused) {
+    bool wasPaused = m_gpuPollingPaused.exchange(paused, std::memory_order_relaxed);
+    if (wasPaused && !paused) {
+        m_cv.notify_all(); // Wake worker to refresh GPU telemetry on fullscreen exit
+    }
+}
+
 void HardwareMonitor::InitCpuMonitor() {
     // 1. Retrieve CPU Name from Windows Registry
     HKEY hKey = nullptr;
@@ -181,8 +188,13 @@ bool HardwareMonitor::QueryCurrentMetrics(HardwareMetrics& metrics) {
     // 2. RAM
     QueryRamUsage(metrics.ram);
 
-    // 3. GPU
-    m_nvml.QueryMetrics(metrics.gpu);
+    // 3. GPU (skip NVML driver polling while hidden during fullscreen apps/games)
+    if (!m_gpuPollingPaused.load(std::memory_order_relaxed)) {
+        m_nvml.QueryMetrics(metrics.gpu);
+        m_lastGpuMetrics = metrics.gpu;
+    } else {
+        metrics.gpu = m_lastGpuMetrics;
+    }
 
     return true;
 }

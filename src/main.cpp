@@ -11,6 +11,7 @@ namespace {
     NOTIFYICONDATAW g_nid = {};
     HICON g_hTrayIcon = nullptr;
     bool g_trayAdded = false;
+    std::wstring g_lastTrayTip;
 
     constexpr const wchar_t* REG_APP_SETTINGS = L"Software\\HardwareTaskbar";
     constexpr const wchar_t* REG_RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -185,6 +186,7 @@ namespace {
 
         if (Shell_NotifyIconW(NIM_ADD, &g_nid)) {
             g_trayAdded = true;
+            g_lastTrayTip = g_nid.szTip;
             g_nid.uVersion = NOTIFYICON_VERSION_4;
             Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
         }
@@ -195,6 +197,7 @@ namespace {
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             g_trayAdded = false;
         }
+        g_lastTrayTip.clear();
         if (g_hTrayIcon) {
             DestroyIcon(g_hTrayIcon);
             g_hTrayIcon = nullptr;
@@ -218,6 +221,9 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 
             HINSTANCE hInstance = reinterpret_cast<LPCREATESTRUCTW>(lParam)->hInstance;
             g_overlayWidget.SetStyle(LoadSavedStyle());
+            g_overlayWidget.SetFullscreenCallback([](bool isFullscreen) {
+                g_hwMonitor.SetGpuPollingPaused(isFullscreen);
+            });
             g_overlayWidget.Initialize(hInstance, hWnd);
 
             // Fetch initial snapshot synchronously
@@ -238,31 +244,29 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
             if (p) {
                 g_overlayWidget.UpdateMetrics(*p);
 
-                // Update tray tooltip with live summary
-                wchar_t tipBuf[128] = {0};
-                std::wstring cpuTip = L"CPU: " + std::to_wstring(p->cpu.usagePercent) + L"%";
-                std::wstring ramTip = L"RAM: " + std::to_wstring(p->ram.usagePercent) + L"%";
-                std::wstring gpuTip = L"GPU: ";
-                if (p->gpu.isAvailable) {
-                    gpuTip += std::to_wstring(p->gpu.utilizationPercent) + L"%";
-                    if (p->gpu.temperatureC > 0) {
-                        gpuTip += L" (" + std::to_wstring(p->gpu.temperatureC) + L"°C)";
+                // Update tray tooltip only when visible and formatted summary actually changed
+                if (g_trayAdded && !g_overlayWidget.IsHiddenForFullscreen()) {
+                    wchar_t tipBuf[128] = {0};
+                    std::wstring cpuTip = L"CPU: " + std::to_wstring(p->cpu.usagePercent) + L"%";
+                    std::wstring ramTip = L"RAM: " + std::to_wstring(p->ram.usagePercent) + L"%";
+                    std::wstring gpuTip = L"GPU: ";
+                    if (p->gpu.isAvailable) {
+                        gpuTip += std::to_wstring(p->gpu.utilizationPercent) + L"%";
+                        if (p->gpu.temperatureC > 0) {
+                            gpuTip += L" (" + std::to_wstring(p->gpu.temperatureC) + L"°C)";
+                        }
+                    } else {
+                        gpuTip += L"--";
                     }
-                } else {
-                    gpuTip += L"--";
+                    swprintf_s(tipBuf, L"%s | %s | %s", cpuTip.c_str(), ramTip.c_str(), gpuTip.c_str());
+                    if (g_lastTrayTip != tipBuf) {
+                        g_lastTrayTip = tipBuf;
+                        wcscpy_s(g_nid.szTip, tipBuf);
+                        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+                    }
                 }
-                swprintf_s(tipBuf, L"%s | %s | %s", cpuTip.c_str(), ramTip.c_str(), gpuTip.c_str());
-                wcscpy_s(g_nid.szTip, tipBuf);
-                Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 
                 delete p;
-
-                // Periodically trim memory every 60 ticks
-                static uint32_t s_ticks = 0;
-                if (++s_ticks >= 60) {
-                    s_ticks = 0;
-                    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
-                }
             }
             return 0;
         }
@@ -333,16 +337,6 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
-    // Ensure thread is attached to the active interactive desktop
-    HWINSTA hWinSta = OpenWindowStationW(L"winsta0", FALSE, MAXIMUM_ALLOWED);
-    if (hWinSta) {
-        SetProcessWindowStation(hWinSta);
-        HDESK hDesk = OpenDesktopW(L"default", 0, FALSE, MAXIMUM_ALLOWED);
-        if (hDesk) {
-            SetThreadDesktop(hDesk);
-        }
-    }
-
     // Single instance mutex
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\HardwareTaskbar_Instance_Mutex_98D2E1");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {

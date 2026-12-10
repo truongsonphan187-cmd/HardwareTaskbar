@@ -23,6 +23,7 @@ public:
 
     void SetInterval(uint32_t intervalMs);
     uint32_t GetInterval() const { return m_intervalMs.load(); }
+    void SetGpuPollingPaused(bool paused);
 
     bool QueryCurrentMetrics(HardwareMetrics& metrics);
 
@@ -40,6 +41,7 @@ private:
     HWND m_hWndTarget = nullptr;
     std::atomic<bool> m_running{false};
     std::atomic<uint32_t> m_intervalMs{1000};
+    std::atomic<bool> m_gpuPollingPaused{false};
     std::thread m_workerThread;
     std::mutex m_cvMutex;
     std::condition_variable m_cv;
@@ -59,4 +61,5 @@ private:
 
     // GPU Telemetry
     NVMLWrapper m_nvml;
+    GpuMetrics m_lastGpuMetrics;
 };

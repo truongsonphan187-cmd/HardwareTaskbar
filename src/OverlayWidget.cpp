@@ -289,6 +289,10 @@ bool OverlayWidget::IsFullScreenActive() const {
     return false;
 }
 
+void OverlayWidget::SetFullscreenCallback(std::function<void(bool)> callback) {
+    m_onFullscreenChanged = std::move(callback);
+}
+
 void OverlayWidget::CheckFullscreenState() {
     if (!m_hWnd || !IsWindow(m_hWnd)) {
         return;
@@ -298,8 +302,14 @@ void OverlayWidget::CheckFullscreenState() {
     if (isFS && !m_hiddenForFullscreen) {
         m_hiddenForFullscreen = true;
         ShowWindow(m_hWnd, SW_HIDE);
+        if (m_onFullscreenChanged) {
+            m_onFullscreenChanged(true);
+        }
     } else if (!isFS && m_hiddenForFullscreen) {
         m_hiddenForFullscreen = false;
+        if (m_onFullscreenChanged) {
+            m_onFullscreenChanged(false);
+        }
         ShowWindow(m_hWnd, SW_SHOWNOACTIVATE);
         Reposition();
     }
@@ -308,16 +318,6 @@ void OverlayWidget::CheckFullscreenState() {
 bool OverlayWidget::Initialize(HINSTANCE hInstance, HWND hWndNotifyTarget) {
     m_hInstance = hInstance;
     m_hWndNotifyTarget = hWndNotifyTarget;
-
-    // Attach to interactive desktop station to ensure Shell_TrayWnd visibility
-    HWINSTA hWinSta = OpenWindowStationW(L"winsta0", FALSE, MAXIMUM_ALLOWED);
-    if (hWinSta) {
-        SetProcessWindowStation(hWinSta);
-        HDESK hDesk = OpenDesktopW(L"default", 0, FALSE, MAXIMUM_ALLOWED);
-        if (hDesk) {
-            SetThreadDesktop(hDesk);
-        }
-    }
 
     // Initialize GDI+
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
@@ -362,9 +362,17 @@ bool OverlayWidget::Initialize(HINSTANCE hInstance, HWND hWndNotifyTarget) {
         SetWindowLongPtrW(m_hWnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(hTaskbar));
     }
 
-    // Hook taskbar location changes, foreground focus, and window size changes
-    m_hWinEventHook = SetWinEventHook(
+    // Hook only exact foreground focus and window location change events (avoid subscribing to all intermediate events)
+    m_hForegroundHook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        nullptr,
+        &OverlayWidget::WinEventProc,
+        0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+    );
+    m_hLocationHook = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_OBJECT_LOCATIONCHANGE,
         nullptr,
         &OverlayWidget::WinEventProc,
@@ -386,10 +394,17 @@ bool OverlayWidget::Initialize(HINSTANCE hInstance, HWND hWndNotifyTarget) {
 }
 
 void OverlayWidget::Destroy() {
-    if (m_hWinEventHook) {
-        UnhookWinEvent(m_hWinEventHook);
-        m_hWinEventHook = nullptr;
+    if (m_hForegroundHook) {
+        UnhookWinEvent(m_hForegroundHook);
+        m_hForegroundHook = nullptr;
     }
+
+    if (m_hLocationHook) {
+        UnhookWinEvent(m_hLocationHook);
+        m_hLocationHook = nullptr;
+    }
+
+    ReleaseSurface();
 
     if (m_hWnd && IsWindow(m_hWnd)) {
         DestroyWindow(m_hWnd);
@@ -543,7 +558,18 @@ bool OverlayWidget::CalculateBounds(int& widgetX, int& widgetY, int& width, int&
     widgetH = std::min(height, taskbarH - 4);
     if (widgetH < 22) widgetH = 22;
 
-    ComputeLayout(widgetH, scale, layout);
+    if (!m_hasCachedLayout ||
+        m_cachedLayoutH != widgetH ||
+        m_cachedLayoutDpi != dpi ||
+        m_cachedLayoutGpuAvail != m_lastMetrics.gpu.isAvailable) {
+        ComputeLayout(widgetH, scale, m_cachedLayout);
+        m_cachedLayoutH = widgetH;
+        m_cachedLayoutDpi = dpi;
+        m_cachedLayoutGpuAvail = m_lastMetrics.gpu.isAvailable;
+        m_hasCachedLayout = true;
+    }
+
+    layout = m_cachedLayout;
     width = layout.totalWidth;
 
     HWND hTrayNotify = FindWindowExW(hTaskbar, nullptr, L"TrayNotifyWnd", nullptr);
@@ -569,7 +595,90 @@ bool OverlayWidget::CalculateBounds(int& widgetX, int& widgetY, int& width, int&
     return true;
 }
 
+bool OverlayWidget::EnsureSurface(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    if (m_hdcMem && m_hBmp && m_pvBits && m_surfaceW == width && m_surfaceH == height) {
+        return true;
+    }
+
+    ReleaseSurface();
+
+    HDC hdcScreen = GetDC(nullptr);
+    if (!hdcScreen) {
+        return false;
+    }
+
+    m_hdcMem = CreateCompatibleDC(hdcScreen);
+    ReleaseDC(nullptr, hdcScreen);
+    if (!m_hdcMem) {
+        return false;
+    }
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height; // Top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    m_hBmp = CreateDIBSection(m_hdcMem, &bmi, DIB_RGB_COLORS, &m_pvBits, nullptr, 0);
+    if (!m_hBmp || !m_pvBits) {
+        ReleaseSurface();
+        return false;
+    }
+
+    m_hOldBmp = SelectObject(m_hdcMem, m_hBmp);
+    m_surfaceW = width;
+    m_surfaceH = height;
+    return true;
+}
+
+void OverlayWidget::ReleaseSurface() {
+    if (m_hdcMem && m_hOldBmp) {
+        SelectObject(m_hdcMem, m_hOldBmp);
+        m_hOldBmp = nullptr;
+    }
+    if (m_hBmp) {
+        DeleteObject(m_hBmp);
+        m_hBmp = nullptr;
+    }
+    if (m_hdcMem) {
+        DeleteDC(m_hdcMem);
+        m_hdcMem = nullptr;
+    }
+    m_pvBits = nullptr;
+    m_surfaceW = 0;
+    m_surfaceH = 0;
+}
+
+bool OverlayWidget::IsHistoryFlat() const {
+    auto isDequeFlat = [](const std::deque<float>& hist) -> bool {
+        if (hist.size() < MAX_HISTORY) {
+            return false;
+        }
+        const float latest = hist.back();
+        for (float val : hist) {
+            if (std::fabs(val - latest) > 1e-5f) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    return isDequeFlat(m_cpuHistory) && isDequeFlat(m_ramHistory) && isDequeFlat(m_gpuHistory);
+}
+
 void OverlayWidget::UpdateMetrics(const HardwareMetrics& metrics) {
+    bool metricsChanged = (!m_hasRenderedMetrics ||
+                           metrics.cpu.usagePercent != m_renderedMetrics.cpu.usagePercent ||
+                           metrics.ram.usagePercent != m_renderedMetrics.ram.usagePercent ||
+                           metrics.gpu.isAvailable != m_renderedMetrics.gpu.isAvailable ||
+                           metrics.gpu.utilizationPercent != m_renderedMetrics.gpu.utilizationPercent ||
+                           metrics.gpu.temperatureC != m_renderedMetrics.gpu.temperatureC);
+
     m_lastMetrics = metrics;
     PushHistory(m_cpuHistory, static_cast<float>(metrics.cpu.usagePercent) / 100.0f, MAX_HISTORY);
     PushHistory(m_ramHistory, static_cast<float>(metrics.ram.usagePercent) / 100.0f, MAX_HISTORY);
@@ -579,8 +688,16 @@ void OverlayWidget::UpdateMetrics(const HardwareMetrics& metrics) {
     if (m_hiddenForFullscreen) {
         return; // Skip rendering layered window while in fullscreen mode to save CPU/GPU cycles
     }
-    // Periodic hardware stat refresh: pass positionChanged = false
-    Render(false);
+
+    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    bool zOrderBroken = (hTaskbar && !IsWindowAbove(m_hWnd, hTaskbar));
+
+    // Skip redundant GDI+ redraw & DWM UpdateLayeredWindow when displayed state hasn't changed
+    // (Sparkline keeps sliding until all MAX_HISTORY points stabilize)
+    bool needsSparklineSlide = (m_style == OverlayStyle::Sparkline && !IsHistoryFlat());
+    if (!m_hasInitialPosition || zOrderBroken || metricsChanged || needsSparklineSlide) {
+        Render(zOrderBroken);
+    }
 }
 
 void OverlayWidget::Reposition() {
@@ -658,29 +775,13 @@ void OverlayWidget::Render(bool positionChanged) {
         positionChanged = true;
     }
 
-    // Double-buffered 32-bit PARGB in-memory canvas
-    HDC hdcScreen = GetDC(nullptr);
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -widgetH; // Top-down DIB
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* pvBits = nullptr;
-    HBITMAP hBmp = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, nullptr, 0);
-    if (!hBmp) {
-        DeleteDC(hdcMem);
-        ReleaseDC(nullptr, hdcScreen);
+    // Reuse persistent 32-bit PARGB in-memory canvas
+    if (!EnsureSurface(width, widgetH)) {
         return;
     }
-    HGDIOBJ hOldBmp = SelectObject(hdcMem, hBmp);
 
     {
-        Gdiplus::Bitmap bmp(width, widgetH, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(pvBits));
+        Gdiplus::Bitmap bmp(width, widgetH, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(m_pvBits));
         Gdiplus::Graphics g(&bmp);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
@@ -881,7 +982,7 @@ void OverlayWidget::Render(bool positionChanged) {
         m_explicitlyMoving = false;
 
         POINT ptDest = { widgetX, widgetY };
-        UpdateLayeredWindow(m_hWnd, NULL, &ptDest, &szDest, hdcMem, &ptSrc, 0, &blend, ULW_ALPHA);
+        UpdateLayeredWindow(m_hWnd, NULL, &ptDest, &szDest, m_hdcMem, &ptSrc, 0, &blend, ULW_ALPHA);
 
         m_lastPos = ptDest;
         m_lastSize = szDest;
@@ -890,13 +991,11 @@ void OverlayWidget::Render(bool positionChanged) {
         m_hasInitialPosition = true;
     } else {
         // Pass NULL for pptDst so DWM does not recalculate desktop window geometry on every tick
-        UpdateLayeredWindow(m_hWnd, NULL, NULL, &szDest, hdcMem, &ptSrc, 0, &blend, ULW_ALPHA);
+        UpdateLayeredWindow(m_hWnd, NULL, NULL, &szDest, m_hdcMem, &ptSrc, 0, &blend, ULW_ALPHA);
     }
 
-    SelectObject(hdcMem, hOldBmp);
-    DeleteObject(hBmp);
-    DeleteDC(hdcMem);
-    ReleaseDC(nullptr, hdcScreen);
+    m_renderedMetrics = m_lastMetrics;
+    m_hasRenderedMetrics = true;
 }
 
 LRESULT CALLBACK OverlayWidget::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -963,14 +1062,29 @@ void CALLBACK OverlayWidget::WinEventProc(HWINEVENTHOOK /*hHook*/, DWORD event, 
         if (hwnd == hTaskbar) {
             g_pWidget->CheckAndReposition();
         }
-    } else if (event == EVENT_OBJECT_LOCATIONCHANGE && idObject == OBJID_WINDOW && idChild == CHILDID_SELF) {
+    } else if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) {
+            return;
+        }
+
         HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
         HWND hNotify = hTaskbar ? FindWindowExW(hTaskbar, nullptr, L"TrayNotifyWnd", nullptr) : nullptr;
         if (hwnd == hTaskbar || hwnd == hNotify) {
             g_pWidget->CheckAndReposition();
-        } else {
-            // A window might have toggled fullscreen size (e.g. F11 or video player)
-            g_pWidget->CheckFullscreenState();
+            return;
         }
+
+        // Ignore location changes from background windows, tooltips, and animations
+        if (hwnd != GetForegroundWindow()) {
+            return;
+        }
+
+        // Debounce foreground window resize/move checks (e.g. window dragging vs F11 fullscreen toggle)
+        ULONGLONG now = GetTickCount64();
+        if (now - g_pWidget->m_lastFgLocationCheckMs < 100) {
+            return;
+        }
+        g_pWidget->m_lastFgLocationCheckMs = now;
+        g_pWidget->CheckFullscreenState();
     }
 }

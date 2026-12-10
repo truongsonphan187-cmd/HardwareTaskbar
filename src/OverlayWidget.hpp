@@ -2,6 +2,7 @@
 
 #include "Common.hpp"
 #include <deque>
+#include <functional>
 #include <gdiplus.h>
 
 class OverlayWidget {
@@ -24,6 +25,8 @@ public:
     void CheckAndReposition();
 
     bool IsExplicitlyMoving() const { return m_explicitlyMoving; }
+    bool IsHiddenForFullscreen() const { return m_hiddenForFullscreen; }
+    void SetFullscreenCallback(std::function<void(bool)> callback);
     HWND GetHwnd() const { return m_hWnd; }
 
     static bool IsWindowAbove(HWND hWndAbove, HWND hWndBelow);
@@ -63,12 +66,17 @@ private:
     void ComputeLayout(int widgetH, float scale, SegmentLayout& layout) const;
     bool CalculateBounds(int& widgetX, int& widgetY, int& width, int& widgetH,
                          RECT& rcTaskbar, RECT& rcNotify, SegmentLayout& layout);
+    bool EnsureSurface(int width, int height);
+    void ReleaseSurface();
+    bool IsHistoryFlat() const;
     void Render(bool positionChanged);
 
     HINSTANCE m_hInstance = nullptr;
     HWND m_hWnd = nullptr;
     HWND m_hWndNotifyTarget = nullptr;
-    HWINEVENTHOOK m_hWinEventHook = nullptr;
+    HWINEVENTHOOK m_hForegroundHook = nullptr;
+    HWINEVENTHOOK m_hLocationHook = nullptr;
+    ULONGLONG m_lastFgLocationCheckMs = 0;
 
     ULONG_PTR m_gdiplusToken = 0;
     bool m_gdiplusInitialized = false;
@@ -79,6 +87,20 @@ private:
     bool m_lightTheme = false;
     OverlayStyle m_style = OverlayStyle::MicroBar;
     int m_baseHeight = 28;
+    std::function<void(bool)> m_onFullscreenChanged;
+
+    SegmentLayout m_cachedLayout = {};
+    int m_cachedLayoutH = 0;
+    UINT m_cachedLayoutDpi = 0;
+    bool m_cachedLayoutGpuAvail = false;
+    bool m_hasCachedLayout = false;
+
+    HDC m_hdcMem = nullptr;
+    HBITMAP m_hBmp = nullptr;
+    HGDIOBJ m_hOldBmp = nullptr;
+    void* m_pvBits = nullptr;
+    int m_surfaceW = 0;
+    int m_surfaceH = 0;
 
     static constexpr size_t MAX_HISTORY = 16;
     std::deque<float> m_cpuHistory;
@@ -86,6 +108,8 @@ private:
     std::deque<float> m_gpuHistory;
 
     HardwareMetrics m_lastMetrics;
+    HardwareMetrics m_renderedMetrics;
+    bool m_hasRenderedMetrics = false;
     RECT m_lastTaskbarRect = {0, 0, 0, 0};
     RECT m_lastNotifyRect = {0, 0, 0, 0};
     POINT m_lastPos = {0, 0};

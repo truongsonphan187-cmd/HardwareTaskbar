@@ -36,12 +36,6 @@ private:
         unsigned int memory;
     };
 
-    struct nvmlMemory_t {
-        unsigned long long total;
-        unsigned long long free;
-        unsigned long long used;
-    };
-
     // Function pointer types
     using nvmlInit_t = int (*)();
     using nvmlShutdown_t = int (*)();
@@ -49,7 +43,6 @@ private:
     using nvmlDeviceGetUtilizationRates_t = int (*)(void* device, nvmlUtilization_t* utilization);
     using nvmlDeviceGetTemperature_t = int (*)(void* device, int sensorType, unsigned int* temp);
     using nvmlDeviceGetName_t = int (*)(void* device, char* name, unsigned int length);
-    using nvmlDeviceGetMemoryInfo_t = int (*)(void* device, nvmlMemory_t* memory);
 
     // Dynamic entry points
     nvmlInit_t m_pfnInit = nullptr;
@@ -58,5 +51,4 @@ private:
     nvmlDeviceGetUtilizationRates_t m_pfnGetUtilization = nullptr;
     nvmlDeviceGetTemperature_t m_pfnGetTemperature = nullptr;
     nvmlDeviceGetName_t m_pfnGetName = nullptr;
-    nvmlDeviceGetMemoryInfo_t m_pfnGetMemoryInfo = nullptr;
 };

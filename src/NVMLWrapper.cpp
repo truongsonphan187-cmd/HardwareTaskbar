@@ -39,7 +39,6 @@ bool NVMLWrapper::Initialize() {
     m_pfnGetUtilization = reinterpret_cast<nvmlDeviceGetUtilizationRates_t>(GetProcAddress(m_hModule, "nvmlDeviceGetUtilizationRates"));
     m_pfnGetTemperature = reinterpret_cast<nvmlDeviceGetTemperature_t>(GetProcAddress(m_hModule, "nvmlDeviceGetTemperature"));
     m_pfnGetName = reinterpret_cast<nvmlDeviceGetName_t>(GetProcAddress(m_hModule, "nvmlDeviceGetName"));
-    m_pfnGetMemoryInfo = reinterpret_cast<nvmlDeviceGetMemoryInfo_t>(GetProcAddress(m_hModule, "nvmlDeviceGetMemoryInfo"));
 
     if (!m_pfnInit || !m_pfnShutdown || !m_pfnGetHandle || !m_pfnGetUtilization || !m_pfnGetTemperature) {
         Shutdown();
@@ -98,7 +97,6 @@ void NVMLWrapper::Shutdown() {
     m_pfnGetUtilization = nullptr;
     m_pfnGetTemperature = nullptr;
     m_pfnGetName = nullptr;
-    m_pfnGetMemoryInfo = nullptr;
 }
 
 bool NVMLWrapper::QueryMetrics(GpuMetrics& metrics) {
@@ -123,22 +121,12 @@ bool NVMLWrapper::QueryMetrics(GpuMetrics& metrics) {
         temp = 0;
     }
 
-    double usedGb = 0.0;
-    double totalGb = 0.0;
-    if (m_pfnGetMemoryInfo) {
-        nvmlMemory_t mem = {0, 0, 0};
-        if (m_pfnGetMemoryInfo(m_deviceHandle, &mem) == NVML_SUCCESS) {
-            usedGb = static_cast<double>(mem.used) / (1024.0 * 1024.0 * 1024.0);
-            totalGb = static_cast<double>(mem.total) / (1024.0 * 1024.0 * 1024.0);
-        }
-    }
-
     metrics.isAvailable = true;
     metrics.deviceName = m_deviceName;
     metrics.utilizationPercent = util.gpu;
     metrics.temperatureC = temp;
-    metrics.vramUsedGb = usedGb;
-    metrics.vramTotalGb = totalGb;
+    metrics.vramUsedGb = 0.0;
+    metrics.vramTotalGb = 0.0;
 
     return true;
 }
