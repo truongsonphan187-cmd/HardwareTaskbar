@@ -13,6 +13,20 @@ namespace {
     bool g_trayAdded = false;
     std::wstring g_lastTrayTip;
 
+    HPOWERNOTIFY g_hSuspendNotify = nullptr;
+    HPOWERNOTIFY g_hDisplayPowerNotify = nullptr;
+    bool g_systemSuspended = false;
+    bool g_displayPoweredOff = false;
+
+    // Windows GUID_CONSOLE_DISPLAY_STATE ({6fe69556-704a-47a0-8f24-c28d936fda47})
+    constexpr GUID K_GUID_CONSOLE_DISPLAY_STATE = {
+        0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+    };
+
+    void UpdatePowerPauseState() {
+        g_hwMonitor.SetPowerPaused(g_systemSuspended || g_displayPoweredOff);
+    }
+
     constexpr const wchar_t* REG_APP_SETTINGS = L"Software\\HardwareTaskbar";
     constexpr const wchar_t* REG_RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -43,7 +57,7 @@ namespace {
     uint32_t LoadSavedInterval() {
         HKEY hKey = nullptr;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_APP_SETTINGS, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-            DWORD val = 1000;
+            DWORD val = 2000;
             DWORD size = sizeof(val);
             DWORD type = 0;
             LONG res = RegQueryValueExW(hKey, L"PollingIntervalMs", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &size);
@@ -52,7 +66,7 @@ namespace {
                 return val;
             }
         }
-        return 1000;
+        return 2000;
     }
 
     void SaveInterval(uint32_t intervalMs) {
@@ -219,22 +233,22 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 
             SetupTrayIcon(hWnd);
 
+            // Subscribe to suspend/resume (S3 & Modern Standby) and display on/off power events
+            g_hSuspendNotify = RegisterSuspendResumeNotification(hWnd, DEVICE_NOTIFY_WINDOW_HANDLE);
+            g_hDisplayPowerNotify = RegisterPowerSettingNotification(
+                hWnd, &K_GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+
             HINSTANCE hInstance = reinterpret_cast<LPCREATESTRUCTW>(lParam)->hInstance;
             g_overlayWidget.SetStyle(LoadSavedStyle());
             g_overlayWidget.SetFullscreenCallback([](bool isFullscreen) {
-                g_hwMonitor.SetGpuPollingPaused(isFullscreen);
+                g_hwMonitor.SetFullscreenPaused(isFullscreen);
             });
             g_overlayWidget.Initialize(hInstance, hWnd);
 
-            // Fetch initial snapshot synchronously
-            HardwareMetrics initialMetrics;
-            g_hwMonitor.QueryCurrentMetrics(initialMetrics);
-            g_overlayWidget.UpdateMetrics(initialMetrics);
-
-            // Start background worker thread using saved interval (1000ms default)
+            // Start background worker thread (initializes CPU & NVML cleanly and posts initial snapshot immediately)
             g_hwMonitor.Start(hWnd, LoadSavedInterval());
 
-            // Trim working set to keep footprint lean (< 10 MB)
+            // One-time startup working set trim to keep footprint lean
             SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
             return 0;
         }
@@ -316,7 +330,57 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
             return 0;
         }
 
-        case WM_DISPLAYCHANGE:
+        case WM_POWERBROADCAST: {
+            switch (wParam) {
+                case PBT_APMSUSPEND: {
+                    g_systemSuspended = true;
+                    UpdatePowerPauseState();
+                    break;
+                }
+                case PBT_APMRESUMEAUTOMATIC:
+                case PBT_APMRESUMESUSPEND: {
+                    bool wasSuspended = g_systemSuspended;
+                    g_systemSuspended = false;
+                    // Allow GPU driver ~3.5s to settle after wake before cleanly re-initializing NVML
+                    g_hwMonitor.ScheduleGpuRecovery(3500, true);
+                    UpdatePowerPauseState();
+                    if (wasSuspended) {
+                        g_overlayWidget.Reposition();
+                    }
+                    break;
+                }
+                case PBT_POWERSETTINGCHANGE: {
+                    const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+                    if (pbs && IsEqualGUID(pbs->PowerSetting, K_GUID_CONSOLE_DISPLAY_STATE) &&
+                        pbs->DataLength >= sizeof(DWORD)) {
+                        DWORD displayState = *reinterpret_cast<const DWORD*>(pbs->Data);
+                        bool isOff = (displayState == 0);
+                        if (isOff != g_displayPoweredOff) {
+                            g_displayPoweredOff = isOff;
+                            if (!isOff) {
+                                // Transitioned from display OFF -> ON: settle GPU driver before resuming NVML
+                                g_hwMonitor.ScheduleGpuRecovery(3500, true);
+                            }
+                            UpdatePowerPauseState();
+                            if (!isOff) {
+                                g_overlayWidget.Reposition();
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            return TRUE;
+        }
+
+        case WM_DISPLAYCHANGE: {
+            // Display topology change or post-TDR recovery: pause GPU polling briefly and cleanly re-init NVML
+            g_hwMonitor.ScheduleGpuRecovery(3000, true);
+            g_overlayWidget.RefreshTheme();
+            g_overlayWidget.Reposition();
+            return 0;
+        }
+
         case WM_SETTINGCHANGE: {
             g_overlayWidget.RefreshTheme();
             g_overlayWidget.Reposition();
@@ -324,6 +388,14 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
         }
 
         case WM_DESTROY: {
+            if (g_hDisplayPowerNotify) {
+                UnregisterPowerSettingNotification(g_hDisplayPowerNotify);
+                g_hDisplayPowerNotify = nullptr;
+            }
+            if (g_hSuspendNotify) {
+                UnregisterSuspendResumeNotification(g_hSuspendNotify);
+                g_hSuspendNotify = nullptr;
+            }
             g_hwMonitor.Stop();
             g_overlayWidget.Destroy();
             RemoveTrayIcon();

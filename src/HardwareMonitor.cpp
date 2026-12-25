@@ -16,11 +16,13 @@ bool HardwareMonitor::Start(HWND hWndTarget, uint32_t intervalMs) {
     }
 
     m_hWndTarget = hWndTarget;
-    m_intervalMs.store(intervalMs);
+    m_intervalMs.store(intervalMs < 200 ? 200 : intervalMs);
+    m_immediateGpuQuery.store(true, std::memory_order_relaxed);
 
-    // Initialize telemetry subsystems
+    // Initialize lightweight CPU telemetry before starting worker thread.
+    // NVML is initialized and shut down exclusively on m_workerThread so it never blocks WM_CREATE
+    // and keeps 100% single-threaded DLL affinity.
     InitCpuMonitor();
-    m_nvml.Initialize();
 
     m_running.store(true);
     m_workerThread = std::thread(&HardwareMonitor::WorkerLoop, this);
@@ -33,32 +35,76 @@ void HardwareMonitor::Stop() {
         return;
     }
 
-    m_running.store(false);
+    {
+        std::lock_guard<std::mutex> lock(m_cvMutex);
+        m_running.store(false);
+    }
     m_cv.notify_all();
 
     if (m_workerThread.joinable()) {
         m_workerThread.join();
     }
 
-    m_nvml.Shutdown();
+    CleanupCpuMonitor();
 }
 
 void HardwareMonitor::SetInterval(uint32_t intervalMs) {
     if (intervalMs < 200) {
         intervalMs = 200;
     }
-    m_intervalMs.store(intervalMs);
+    {
+        std::lock_guard<std::mutex> lock(m_cvMutex);
+        m_intervalMs.store(intervalMs);
+    }
     m_cv.notify_all(); // Wake up worker to immediately adopt new interval
 }
 
-void HardwareMonitor::SetGpuPollingPaused(bool paused) {
-    bool wasPaused = m_gpuPollingPaused.exchange(paused, std::memory_order_relaxed);
-    if (wasPaused && !paused) {
-        m_cv.notify_all(); // Wake worker to refresh GPU telemetry on fullscreen exit
+void HardwareMonitor::SetFullscreenPaused(bool paused) {
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(m_cvMutex);
+        bool wasPaused = m_pausedForFullscreen.exchange(paused, std::memory_order_relaxed);
+        if (wasPaused && !paused) {
+            m_immediateGpuQuery.store(true, std::memory_order_relaxed);
+            wake = true;
+        }
+    }
+    if (wake) {
+        m_cv.notify_all(); // Immediately refresh GPU telemetry on fullscreen exit
     }
 }
 
+void HardwareMonitor::SetPowerPaused(bool paused) {
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(m_cvMutex);
+        bool wasPaused = m_pausedForPower.exchange(paused, std::memory_order_relaxed);
+        if (wasPaused && !paused) {
+            m_immediateGpuQuery.store(true, std::memory_order_relaxed);
+            wake = true;
+        }
+    }
+    if (wake) {
+        m_cv.notify_all();
+    }
+}
+
+void HardwareMonitor::ScheduleGpuRecovery(uint32_t settleDelayMs, bool forceReinit) {
+    ULONGLONG targetMs = GetTickCount64() + settleDelayMs;
+    ULONGLONG prev = m_gpuResumeAfterMs.load(std::memory_order_relaxed);
+    while (targetMs > prev && !m_gpuResumeAfterMs.compare_exchange_weak(prev, targetMs, std::memory_order_relaxed)) {
+    }
+    if (forceReinit) {
+        m_forceGpuReinit.store(true, std::memory_order_relaxed);
+    }
+    m_immediateGpuQuery.store(true, std::memory_order_relaxed);
+}
+
 void HardwareMonitor::InitCpuMonitor() {
+    if (m_pdhInitialized || m_hasPrevTimes) {
+        return;
+    }
+
     // 1. Retrieve CPU Name from Windows Registry
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
@@ -117,6 +163,7 @@ void HardwareMonitor::CleanupCpuMonitor() {
         m_pdhCounter = nullptr;
         m_pdhInitialized = false;
     }
+    m_hasPrevTimes = false;
 }
 
 uint32_t HardwareMonitor::QueryCpuUsage() {
@@ -179,6 +226,27 @@ void HardwareMonitor::QueryRamUsage(RamMetrics& metrics) {
     }
 }
 
+bool HardwareMonitor::ShouldQueryGpu(ULONGLONG nowMs) {
+    if (m_pausedForFullscreen.load(std::memory_order_relaxed) ||
+        m_pausedForPower.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    if (nowMs < m_gpuResumeAfterMs.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    if (m_immediateGpuQuery.exchange(false, std::memory_order_relaxed)) {
+        return true;
+    }
+
+    if (!m_hasGpuSample) {
+        return true;
+    }
+
+    return (nowMs - m_lastGpuQueryMs) >= MIN_GPU_POLL_INTERVAL_MS;
+}
+
 bool HardwareMonitor::QueryCurrentMetrics(HardwareMetrics& metrics) {
     // 1. CPU
     metrics.cpu.usagePercent = QueryCpuUsage();
@@ -188,10 +256,16 @@ bool HardwareMonitor::QueryCurrentMetrics(HardwareMetrics& metrics) {
     // 2. RAM
     QueryRamUsage(metrics.ram);
 
-    // 3. GPU (skip NVML driver polling while hidden during fullscreen apps/games)
-    if (!m_gpuPollingPaused.load(std::memory_order_relaxed)) {
+    // 3. GPU (respects fullscreen pause, power pause, display/wake settle cooldown, and >= 2s cadence)
+    ULONGLONG nowMs = GetTickCount64();
+    if (ShouldQueryGpu(nowMs)) {
+        if (m_forceGpuReinit.exchange(false, std::memory_order_relaxed)) {
+            m_nvml.PrepareForReinit();
+        }
         m_nvml.QueryMetrics(metrics.gpu);
         m_lastGpuMetrics = metrics.gpu;
+        m_lastGpuQueryMs = nowMs;
+        m_hasGpuSample = true;
     } else {
         metrics.gpu = m_lastGpuMetrics;
     }
@@ -201,6 +275,15 @@ bool HardwareMonitor::QueryCurrentMetrics(HardwareMetrics& metrics) {
 
 void HardwareMonitor::WorkerLoop() {
     while (m_running.load()) {
+        // When suspended or display is powered off, sleep completely until resumed or stopped
+        if (m_pausedForPower.load(std::memory_order_relaxed)) {
+            std::unique_lock<std::mutex> lock(m_cvMutex);
+            m_cv.wait(lock, [this] {
+                return !m_running.load() || !m_pausedForPower.load(std::memory_order_relaxed);
+            });
+            continue;
+        }
+
         auto* pMetrics = new HardwareMetrics();
         QueryCurrentMetrics(*pMetrics);
 
@@ -216,7 +299,10 @@ void HardwareMonitor::WorkerLoop() {
         // Sleep interruptibly
         std::unique_lock<std::mutex> lock(m_cvMutex);
         m_cv.wait_for(lock, std::chrono::milliseconds(m_intervalMs.load()), [this] {
-            return !m_running.load();
+            return !m_running.load() || m_pausedForPower.load(std::memory_order_relaxed);
         });
     }
+
+    // Shut down NVML on the same thread that initialized and queried it
+    m_nvml.Shutdown();
 }

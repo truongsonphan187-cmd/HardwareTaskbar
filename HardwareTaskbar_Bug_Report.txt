@@ -1,0 +1,129 @@
+================================================================================
+BÁO CÁO ĐIỀU TRA LỖI — HARDWARETASKBAR (D:\Projects\HardwareTaskbar)
+Ngày lập: 25/12/2026
+Môi trường: Lenovo Legion R7000P ADR10 (Ryzen 9 8940HX + RTX 5060 Laptop GPU)
+OS: Windows 11 Home 26H2 (Build 26300.9974) | NVIDIA Driver: 621.01 (nvml.dll 8.17.16.2101)
+================================================================================
+
+1. TÓM TẮT SỰ CỐ TỪ WINDOWS EVENT VIEWER
+--------------------------------------------------------------------------------
+HardwareTaskbar.exe bị crash hoàn toàn (Access Violation 0xc0000005) tại CÙNG MỘT
+ĐỊA CHỈ bộ nhớ bên trong nvml.dll mỗi khi driver card rời NVIDIA (nvlddmkm) xảy
+ra TDR reset hoặc mất kết nối GPU:
+
+  - 10/12/2026 19:34:46 — HardwareTaskbar.exe crash (sau nvlddmkm TDR 19:34:43)
+  - 11/12/2026 13:43:47 — HardwareTaskbar.exe crash (sau nvlddmkm TDR 13:43:46)
+  - 23/12/2026 10:57:00 — HardwareTaskbar.exe crash (sau nvlddmkm TDR 10:56:57)
+  - 25/12/2026 10:37:55 — HardwareTaskbar.exe crash (sau nvlddmkm TDR 10:37:53)
+
+Chữ ký lỗi lặp lại 100% giống hệt nhau:
+  Faulting application : D:\Projects\HardwareTaskbar\build\Release\HardwareTaskbar.exe
+  Faulting module      : ...\DriverStore\FileRepository\nvlti.inf_amd64_...\nvml.dll
+  Module version       : 8.17.16.2101
+  Exception code       : 0xc0000005 (EXCEPTION_ACCESS_VIOLATION)
+  Fault offset         : 0x00000000000fd4d0
+
+=> Kết luận: HardwareTaskbar KHÔNG phải là nguyên nhân gốc làm sập driver NVIDIA
+(nvlddmkm), nhưng cách mã nguồn hiện tại giữ và gọi NVML đang KHÔNG AN TOÀN khi
+GPU reset/sleep, khiến app chết cứng ngay lập tức và tiềm ẩn rủi ro poll driver
+sai thời điểm.
+
+2. CÁC LỖI CỤ THỂ TRONG MÃ NGUỒN (CODE AUDIT)
+--------------------------------------------------------------------------------
+[LỖI #1 — NGHIÊM TRỌNG / GÂY CRASH 0xc0000005]
+File: src\NVMLWrapper.cpp (dòng 55, 113-122)
+Nguyên nhân:
+  - NVMLWrapper::Initialize() gọi m_pfnGetHandle(0, &m_deviceHandle) ĐÚNG 1 LẦN
+    lúc khởi động rồi lưu chết con trỏ raw m_deviceHandle suốt vòng đời app.
+  - NVMLWrapper::QueryMetrics() gọi thẳng:
+        m_pfnGetUtilization(m_deviceHandle, &util)
+        m_pfnGetTemperature(m_deviceHandle, 0, &temp)
+    mỗi 1 giây mà:
+      1) Không có lớp bọc SEH (__try / __except) để chặn Access Violation nếu
+         nvml.dll dereference con trỏ nội bộ đã chết sau khi nvlddmkm reset.
+      2) Không phân biệt mã lỗi nvmlReturn_t (chỉ kiểm tra != NVML_SUCCESS).
+         Khi GPU trả NVML_ERROR_GPU_IS_LOST (15), NVML_ERROR_RESET_REQUIRED (21),
+         hoặc NVML_ERROR_UNINITIALIZED (1), app KHÔNG gọi Shutdown() + Initialize()
+         để lấy lại handle mới. Nếu không crash thì chỉ số GPU cũng kẹt "--" mãi mãi.
+
+[LỖI #2 — LEAK SESSION NVML KHI KHỞI TẠO THẤT BẠI]
+File: src\NVMLWrapper.cpp (dòng 49-58, 81-85)
+Nguyên nhân:
+  - Ở dòng 49, m_pfnInit() thành công.
+  - Ở dòng 55, nếu m_pfnGetHandle(0, &m_deviceHandle) thất bại, code gọi Shutdown().
+  - Nhưng trong Shutdown() (dòng 82):
+        if (m_initialized && m_pfnShutdown) { m_pfnShutdown(); ... }
+    Lúc này m_initialized VẪN LÀ false (chỉ được gán true ở dòng 77)!
+    => m_pfnShutdown() KHÔNG BAO GIỜ ĐƯỢC GỌI trước khi FreeLibrary(m_hModule),
+    làm rò rỉ phiên khởi tạo nội bộ của nvml.dll.
+
+[LỖI #3 — POLL NVML MỖI 1 GIÂY XUYÊN SUỐT LÚC SLEEP/WAKE & KHÔNG XỬ LÝ POWER EVENT]
+File: src\main.cpp (dòng 319-324) & src\HardwareMonitor.cpp (dòng 191-221)
+Nguyên nhân:
+  - Chu kỳ mặc định PollingIntervalMs = 1000ms gọi nvml.dll liên tục mỗi giây.
+  - MainWndProc chỉ xử lý WM_DISPLAYCHANGE và WM_SETTINGCHANGE để vẽ lại UI,
+    HOÀN TOÀN KHÔNG xử lý WM_POWERBROADCAST (PBT_APMSUSPEND / PBT_APMRESUMEAUTOMATIC).
+  - Hậu quả:
+      * Khi máy chuẩn bị Sleep hoặc vừa Wake từ S3/Modern Standby, worker thread
+        vẫn gọi nvml.dll đúng lúc driver GPU đang chuyển trạng thái nguồn D0 <-> D3.
+      * Trên máy bật Hybrid/Optimus, việc poll nvml mỗi 1 giây làm dGPU liên tục
+        bị đánh thức khỏi trạng thái ngủ sâu (tốn pin & nóng máy).
+      * Khi WM_DISPLAYCHANGE xảy ra sau GPU TDR, app không chủ động tạm dừng/re-init NVML.
+
+[LỖI #4 — THỨ TỰ GỌI KHỞI TẠO BỊ NGƯỢC TRONG WM_CREATE]
+File: src\main.cpp (dòng 230-235)
+Nguyên nhân:
+  - Dòng 231 gọi g_hwMonitor.QueryCurrentMetrics(initialMetrics) TRƯỚC dòng 235
+    g_hwMonitor.Start(hWnd, LoadSavedInterval()).
+  - Do Start() mới là nơi gọi InitCpuMonitor() và m_nvml.Initialize(), nên lần
+    QueryCurrentMetrics() đầu tiên chạy khi PDH & NVML đều chưa khởi tạo (luôn
+    trả về GPU = Not Detected ở frame đầu).
+
+3. ĐỀ XUẤT HƯỚNG SỬA CHUẨN CHO HARDWARETASKBAR
+--------------------------------------------------------------------------------
+1) Sửa leak nvmlShutdown() trong NVMLWrapper.cpp:
+   - Thêm cờ bool m_nvmlInited = false; gán true NGAY sau khi m_pfnInit() == 0,
+     và kiểm tra m_nvmlInited trong Shutdown() để luôn gọi m_pfnShutdown() trước
+     FreeLibrary().
+
+2) Bọc gọi hàm NVML bằng SEH (__try / __except) + tự Re-initialize khi mất GPU:
+   - Tách riêng 1 hàm C-style không chứa đối tượng C++ cần unwind (như std::wstring):
+       static int SafeNvmlCall(
+           nvmlDeviceGetUtilizationRates_t pfnUtil,
+           nvmlDeviceGetTemperature_t pfnTemp,
+           void* handle,
+           nvmlUtilization_t* outUtil,
+           unsigned int* outTemp,
+           bool* outCrashed)
+       {
+           *outCrashed = false;
+           __try {
+               int rc = pfnUtil(handle, outUtil);
+               if (rc != 0) return rc;
+               if (pfnTemp(handle, 0, outTemp) != 0) *outTemp = 0;
+               return 0;
+           } __except (EXCEPTION_EXECUTE_HANDLER) {
+               *outCrashed = true;
+               return -1;
+           }
+       }
+   - Khi outCrashed == true HOẶC mã lỗi là NVML_ERROR_GPU_IS_LOST (15),
+     NVML_ERROR_RESET_REQUIRED (21), NVML_ERROR_UNKNOWN (999):
+       * Gọi Shutdown() (hoặc bỏ qua FreeLibrary nếu nvml.dll vừa nổ SEH — chỉ
+         reset m_deviceHandle = nullptr và đánh dấu cần re-init).
+       * Đặt cooldown 5–8 giây (tránh spam driver lúc đang hồi phục TDR), hiển thị
+         GPU "--", sau đó tự động gọi lại Initialize() để hồi phục mượt mà.
+
+3) Bắt WM_POWERBROADCAST và WM_DISPLAYCHANGE trong MainWndProc (src\main.cpp):
+   - Khi nhận PBT_APMSUSPEND: gọi g_hwMonitor.SetGpuPollingPaused(true).
+   - Khi nhận PBT_APMRESUMEAUTOMATIC / PBT_APMRESUMESUSPEND / WM_DISPLAYCHANGE:
+     giữ pause ~3 giây rồi mở lại polling (và cho phép NVML tự re-init nếu mất handle).
+
+4) Sửa thứ tự gọi trong WM_CREATE (src\main.cpp:230-235):
+   - Gọi g_hwMonitor.Start(...) trước (hoặc init CPU/NVML trước khi QueryCurrentMetrics).
+
+5) Khuyến nghị thêm về tần suất poll:
+   - Đổi Refresh Rate mặc định từ 1s sang 2s (Balanced) hoặc tách riêng chu kỳ
+     poll NVML = 2-3 giây trong khi CPU/RAM vẫn giữ 1 giây để giảm áp lực lên
+     driver NVIDIA.
+================================================================================
